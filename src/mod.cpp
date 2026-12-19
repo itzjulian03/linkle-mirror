@@ -62,6 +62,7 @@ ConfigVarHandle g_varEarMode = 0;  // 0 = culling off for the ear, 1 = swap fron
 ConfigVarHandle g_varAlignX = 0;   // tenths of a unit, her right
 ConfigVarHandle g_varAlignY = 0;   // tenths of a unit, up
 ConfigVarHandle g_varAlignZ = 0;   // tenths of a unit, her forward
+ConfigVarHandle g_varCullNone = 0; // true = culling OFF on the cull_mask parts (same as D-pad Up)
 
 bool g_mirror = true;
 bool g_swapCull = true;
@@ -80,10 +81,15 @@ bool g_prevUp = false;
 bool g_prevDown = false;
 bool g_prevLeft = false;
 bool g_prevRight = false;
+bool g_cullNoneCfg = false;
 bool g_cullNone = false;   // D-pad Up: false = swap front/back culling, true = turn culling OFF (double-sided)
 bool g_swappedNone = false;
 daAlink_c* g_lastLink = nullptr;     // last Link we touched, so mod_shutdown can undo our changes
 uint32_t g_lastLinkFrame = 0xFFFFFF00u;
+
+bool cull_none_eff() {
+    return g_cullNone != g_cullNoneCfg;
+}
 
 int64_t effective_mask() {
     return g_cullMask ^ g_padXor;
@@ -126,6 +132,9 @@ void refresh_config() {
     }
     if (svc_config->get_bool(mod_ctx, g_varCull, &b) == MOD_OK) {
         g_swapCull = b;
+    }
+    if (svc_config->get_bool(mod_ctx, g_varCullNone, &b) == MOD_OK) {
+        g_cullNoneCfg = b;
     }
     int64_t i = 0;
     if (svc_config->get_int(mod_ctx, g_varMask, &i) == MOD_OK) {
@@ -208,7 +217,7 @@ void cull_swap_on(daAlink_c* link) {
         return;
     }
     g_swappedMask = effective_mask();
-    g_swappedNone = g_cullNone;
+    g_swappedNone = cull_none_eff();
     J3DModel* models[MAX_MODELS];
     collect_models(link, g_swappedMask, models);
     for (int k = 0; k < MAX_MODELS; ++k) {
@@ -408,7 +417,7 @@ HookAction on_link_draw_pre(ModContext*, void* args, void*, void*) {
     if (should_mirror()) {
         set_mirrored(link, true);
         if (g_swapCull) {
-            if (g_cullSwapped && (g_swappedMask != effective_mask() || g_swappedNone != g_cullNone)) {
+            if (g_cullSwapped && (g_swappedMask != effective_mask() || g_swappedNone != cull_none_eff())) {
                 cull_swap_off(link);  // mask changed: undo, then redo with the new mask below
             }
             cull_swap_on(link);
@@ -449,6 +458,7 @@ extern "C" {
 MOD_EXPORT ModResult mod_initialize(ModError* error) {
     if (register_bool("mirror", true, &g_varMirror) != MOD_OK ||
         register_bool("swap_cull", true, &g_varCull) != MOD_OK ||
+        register_bool("cull_none", false, &g_varCullNone) != MOD_OK ||
         register_int("cull_mask", 1, &g_varMask) != MOD_OK ||
         register_int("face_axis", 2, &g_varFaceAxis) != MOD_OK ||
         register_int("hand_axis", 2, &g_varHandAxis) != MOD_OK ||

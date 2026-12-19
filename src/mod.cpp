@@ -223,7 +223,7 @@ void cull_swap_on(daAlink_c* link) {
         for (u16 i = 0; i < n; ++i) {
             J3DColorBlock* cb = d->getMaterialNodePointer(i)->getColorBlock();
             g_savedCull[k][i] = cb->getCullMode();
-            cb->setCullMode(g_swappedNone ? 0 : swap_cull(g_savedCull[k][i]));
+            cb->setCullMode(static_cast<u8>(g_swappedNone ? 0 : swap_cull(g_savedCull[k][i])));
         }
     }
     g_cullSwapped = true;
@@ -314,7 +314,7 @@ void ear_on(daAlink_c* link) {
             EarEntry e{models[k], i, cb->getCullMode()};
             g_ear.push_back(e);
             if (g_earMode == 0) {
-                cb->setCullMode(0);
+                cb->setCullMode(static_cast<u8>(0));
             } else if (g_earMode == 1) {
                 cb->setCullMode(swap_cull(e.saved));
             }

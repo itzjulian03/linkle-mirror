@@ -1,8 +1,8 @@
 {
-  "id": "com.example.bo_moves",
-  "name": "Bo RNG",
+  "id": "com.example.linkle_mirror",
+  "name": "Linkle Mirror",
   "version": "1.1.0",
   "author": "You",
-  "description": "Bo sidesteps and grabs only"
+  "description": "Mirror Linkle"
 }
 

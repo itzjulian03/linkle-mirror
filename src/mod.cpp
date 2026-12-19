@@ -68,6 +68,39 @@ void collect_models(daAlink_c* link, int64_t mask, J3DModel** out) {
     }
 }
 
+bool in_sumo() {
+    return static_cast<uint32_t>(g_frame - g_lastWrestlerTick) <= 3;
+}
+
+bool should_mirror() {
+    return g_mirror && in_sumo();
+}
+
+void refresh_config() {
+    bool b = false;
+    if (svc_config->get_bool(mod_ctx, g_varMirror, &b) == MOD_OK) {
+        g_mirror = b;
+    }
+    if (svc_config->get_bool(mod_ctx, g_varCull, &b) == MOD_OK) {
+        g_swapCull = b;
+    }
+    int64_t i = 0;
+    if (svc_config->get_int(mod_ctx, g_varMask, &i) == MOD_OK) {
+        g_cullMask = i;
+    }
+}
+
+// Force the sign of the model's base scale X. Idempotent: calling it twice is harmless.
+void set_mirrored(daAlink_c* link, bool mirrored) {
+    J3DModel* m = link->mpLinkModel;
+    if (m == nullptr) {
+        return;
+    }
+    Vec* s = m->getBaseScale();
+    const float mag = std::fabs(s->x);
+    s->x = mirrored ? -mag : mag;
+}
+
 // GX cull modes: 0 = none, 1 = front, 2 = back. Swap front and back, leave none alone.
 uint8_t swap_cull(uint8_t c) {
     if (c == 1) {

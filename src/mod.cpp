@@ -45,7 +45,7 @@ ConfigVarHandle g_varMask = 0;    // which of her models get the cull swap (bit 
 
 bool g_mirror = true;
 bool g_swapCull = true;
-int64_t g_cullMask = 15;  // body + face + hat + hands
+int64_t g_cullMask = 1;   // body only; the other parts are mirrored by scale instead (see set_mirrored)
 int64_t g_padXor = 0;     // live toggles from the D-pad: Up flips the face bit, Down flips the hands bit
 bool g_prevUp = false;
 bool g_prevDown = false;
@@ -102,15 +102,21 @@ void refresh_config() {
     }
 }
 
-// Force the sign of the model's base scale X. Idempotent: calling it twice is harmless.
+// Force the sign of the base scale X on EVERY model that makes up her body: body, face, hat, hands and
+// both boots. Idempotent: calling it twice is harmless.
 void set_mirrored(daAlink_c* link, bool mirrored) {
-    J3DModel* m = link->mpLinkModel;
-    if (m == nullptr) {
-        return;
+    J3DModel* parts[] = {
+        link->mpLinkModel,     link->mpLinkFaceModel,     link->mpLinkHatModel,
+        link->mpLinkHandModel, link->mpLinkBootModels[0], link->mpLinkBootModels[1],
+    };
+    for (J3DModel* m : parts) {
+        if (m == nullptr) {
+            continue;
+        }
+        Vec* s = m->getBaseScale();
+        const float mag = std::fabs(s->x);
+        s->x = mirrored ? -mag : mag;
     }
-    Vec* s = m->getBaseScale();
-    const float mag = std::fabs(s->x);
-    s->x = mirrored ? -mag : mag;
 }
 
 // GX cull modes: 0 = none, 1 = front, 2 = back. Swap front and back, leave none alone.
@@ -253,7 +259,7 @@ extern "C" {
 MOD_EXPORT ModResult mod_initialize(ModError* error) {
     if (register_bool("mirror", true, &g_varMirror) != MOD_OK ||
         register_bool("swap_cull", true, &g_varCull) != MOD_OK ||
-        register_int("cull_mask", 15, &g_varMask) != MOD_OK)
+        register_int("cull_mask", 1, &g_varMask) != MOD_OK)
     {
         return mods::set_error(error, MOD_ERROR, "failed to register config vars");
     }

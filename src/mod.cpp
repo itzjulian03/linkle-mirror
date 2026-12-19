@@ -502,7 +502,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         return mods::set_error(error, MOD_ERROR, "failed to hook daAlink_c::draw");
     }
 
-    mods::log::info("linkle_mirror initialized");
+    mods::log::info("linkle_mirror initialized (build marker: NONEMASK-14)");
     return MOD_OK;
 }
 

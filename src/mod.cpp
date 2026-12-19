@@ -47,8 +47,26 @@ uint32_t g_frame = 0;
 uint32_t g_lastWrestlerTick = 0xFFFFFF00u;
 
 // Original cull mode of every material on her model, so we restore exactly what the game had.
-std::vector<uint8_t> g_savedCull;
+constexpr int MAX_MODELS = 8;
+std::vector<uint8_t> g_savedCull[MAX_MODELS];
 bool g_cullSwapped = false;
+
+// Every separate J3D model that makes up her visible body. Her face, hair and hat are NOT part of
+// mpLinkModel, so they need their own cull swap. Names are from memory of d_a_alink.h; delete or fix
+// any the compiler rejects (and add any other J3DModel* members of daAlink_c you find there).
+int collect_models(daAlink_c* link, J3DModel** out) {
+    int n = 0;
+    auto add = [&](J3DModel* m) {
+        if (m != nullptr && n < MAX_MODELS) {
+            out[n++] = m;
+        }
+    };
+    add(link->mpLinkModel);
+    add(link->mpLinkFaceModel);
+    add(link->mpLinkHatModel);
+    add(link->mpKatsuraModel);
+    return n;
+}
 
 bool in_sumo() {
     return static_cast<uint32_t>(g_frame - g_lastWrestlerTick) <= 3;
@@ -91,30 +109,36 @@ uint8_t swap_cull(uint8_t c) {
 }
 
 void cull_swap_on(daAlink_c* link) {
-    J3DModel* m = link->mpLinkModel;
-    if (m == nullptr || g_cullSwapped) {
+    if (g_cullSwapped) {
         return;
     }
-    J3DModelData* d = m->getModelData();
-    const u16 n = d->getMaterialNum();
-    g_savedCull.assign(n, 0);
-    for (u16 i = 0; i < n; ++i) {
-        J3DColorBlock* cb = d->getMaterialNodePointer(i)->getColorBlock();
-        g_savedCull[i] = cb->getCullMode();
-        cb->setCullMode(swap_cull(g_savedCull[i]));
+    J3DModel* models[MAX_MODELS];
+    const int count = collect_models(link, models);
+    for (int k = 0; k < count; ++k) {
+        J3DModelData* d = models[k]->getModelData();
+        const u16 n = d->getMaterialNum();
+        g_savedCull[k].assign(n, 0);
+        for (u16 i = 0; i < n; ++i) {
+            J3DColorBlock* cb = d->getMaterialNodePointer(i)->getColorBlock();
+            g_savedCull[k][i] = cb->getCullMode();
+            cb->setCullMode(swap_cull(g_savedCull[k][i]));
+        }
     }
     g_cullSwapped = true;
 }
 
 void cull_swap_off(daAlink_c* link) {
-    J3DModel* m = link->mpLinkModel;
-    if (m == nullptr || !g_cullSwapped) {
+    if (!g_cullSwapped) {
         return;
     }
-    J3DModelData* d = m->getModelData();
-    const u16 n = d->getMaterialNum();
-    for (u16 i = 0; i < n && i < g_savedCull.size(); ++i) {
-        d->getMaterialNodePointer(i)->getColorBlock()->setCullMode(g_savedCull[i]);
+    J3DModel* models[MAX_MODELS];
+    const int count = collect_models(link, models);
+    for (int k = 0; k < count; ++k) {
+        J3DModelData* d = models[k]->getModelData();
+        const u16 n = d->getMaterialNum();
+        for (u16 i = 0; i < n && i < g_savedCull[k].size(); ++i) {
+            d->getMaterialNodePointer(i)->getColorBlock()->setCullMode(g_savedCull[k][i]);
+        }
     }
     g_cullSwapped = false;
 }

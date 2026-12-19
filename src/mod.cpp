@@ -61,6 +61,7 @@ ConfigVarHandle g_varEarMode = 0;  // ear (material "al_ear*"): 0 = culling off,
 ConfigVarHandle g_varAlignX = 0;   // tenths of a unit, her right
 ConfigVarHandle g_varAlignY = 0;   // tenths of a unit, up
 ConfigVarHandle g_varAlignZ = 0;   // tenths of a unit, her forward
+ConfigVarHandle g_varNoneMask = 0; // parts that get culling OFF (same bits as cull_mask); default 14 = face + hat + hands
 ConfigVarHandle g_varCullNone = 0; // true = culling OFF on the cull_mask parts (same as D-pad Up)
 
 bool g_mirror = true;
@@ -68,7 +69,9 @@ bool g_swapCull = true;
 int64_t g_faceAxis = 2;
 int64_t g_handAxis = 2;
 int64_t g_bootAxis = 0;
-int64_t g_cullMask = 9;   // body only; the other parts are mirrored by scale instead (see set_mirrored)
+int64_t g_noneMask = 14;
+int64_t g_swappedNoneMask = 14;
+int64_t g_cullMask = 1;   // body only; the other parts are mirrored by scale instead (see set_mirrored)
 int64_t g_earMode = 0;
 int64_t g_alignX = 30;
 int64_t g_alignY = 0;
@@ -134,6 +137,9 @@ void refresh_config() {
     int64_t i = 0;
     if (svc_config->get_int(mod_ctx, g_varMask, &i) == MOD_OK) {
         g_cullMask = i;
+    }
+    if (svc_config->get_int(mod_ctx, g_varNoneMask, &i) == MOD_OK) {
+        g_noneMask = i;
     }
     if (svc_config->get_int(mod_ctx, g_varFaceAxis, &i) == MOD_OK) {
         g_faceAxis = i;
@@ -208,7 +214,8 @@ void cull_swap_on(daAlink_c* link) {
     if (g_cullSwapped) {
         return;
     }
-    g_swappedMask = effective_mask();
+    g_swappedMask = effective_mask() | g_noneMask;
+    g_swappedNoneMask = g_noneMask;
     g_swappedNone = cull_none_eff();
     J3DModel* models[MAX_MODELS];
     collect_models(link, g_swappedMask, models);
@@ -223,7 +230,8 @@ void cull_swap_on(daAlink_c* link) {
         for (u16 i = 0; i < n; ++i) {
             J3DColorBlock* cb = d->getMaterialNodePointer(i)->getColorBlock();
             g_savedCull[k][i] = cb->getCullMode();
-            cb->setCullMode(static_cast<u8>(g_swappedNone ? 0 : swap_cull(g_savedCull[k][i])));
+            const bool none = g_swappedNone || ((g_swappedNoneMask >> k) & 1) != 0;
+            cb->setCullMode(static_cast<u8>(none ? 0 : swap_cull(g_savedCull[k][i])));
         }
     }
     g_cullSwapped = true;
@@ -421,7 +429,8 @@ HookAction on_link_draw_pre(ModContext*, void* args, void*, void*) {
         }
         set_mirrored(link, true);
         if (g_swapCull) {
-            if (g_cullSwapped && (g_swappedMask != effective_mask() || g_swappedNone != cull_none_eff())) {
+            if (g_cullSwapped && (g_swappedMask != (effective_mask() | g_noneMask) || g_swappedNoneMask != g_noneMask ||
+                                    g_swappedNone != cull_none_eff())) {
                 ear_off(link);
                 cull_swap_off(link);  // mask changed: undo, then redo with the new mask below
             }
@@ -465,7 +474,8 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     if (register_bool("mirror", true, &g_varMirror) != MOD_OK ||
         register_bool("swap_cull", true, &g_varCull) != MOD_OK ||
         register_bool("cull_none", false, &g_varCullNone) != MOD_OK ||
-        register_int("cull_mask", 9, &g_varMask) != MOD_OK ||
+        register_int("cull_mask", 1, &g_varMask) != MOD_OK ||
+        register_int("none_mask", 14, &g_varNoneMask) != MOD_OK ||
         register_int("face_axis", 2, &g_varFaceAxis) != MOD_OK ||
         register_int("hand_axis", 2, &g_varHandAxis) != MOD_OK ||
         register_int("boot_axis", 0, &g_varBootAxis) != MOD_OK ||

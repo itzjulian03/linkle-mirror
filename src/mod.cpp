@@ -21,6 +21,7 @@
 #include "d/actor/d_a_alink.h"
 #include "d/actor/d_a_npc_wrestler.h"
 #include "d/d_com_inf_game.h"
+#include "m_Do/m_Do_controller_pad.h"
 
 #include <cmath>
 #include <cstdint>
@@ -45,6 +46,13 @@ ConfigVarHandle g_varMask = 0;    // which of her models get the cull swap (bit 
 bool g_mirror = true;
 bool g_swapCull = true;
 int64_t g_cullMask = 15;  // body + face + hat + hands
+int64_t g_padXor = 0;     // live toggles from the D-pad: Up flips the face bit, Down flips the hands bit
+bool g_prevUp = false;
+bool g_prevDown = false;
+
+int64_t effective_mask() {
+    return g_cullMask ^ g_padXor;
+}
 
 uint32_t g_frame = 0;
 uint32_t g_lastWrestlerTick = 0xFFFFFF00u;
@@ -118,7 +126,7 @@ void cull_swap_on(daAlink_c* link) {
     if (g_cullSwapped) {
         return;
     }
-    g_swappedMask = g_cullMask;
+    g_swappedMask = effective_mask();
     J3DModel* models[MAX_MODELS];
     collect_models(link, g_swappedMask, models);
     for (int k = 0; k < MAX_MODELS; ++k) {
@@ -149,7 +157,8 @@ void cull_swap_off(daAlink_c* link) {
             continue;
         }
         J3DModelData* d = models[k]->getModelData();
-        for (u16 i = 0; i < g_savedCull[k].size(); ++i) {
+        const u16 nowCount = d->getMaterialNum();
+        for (u16 i = 0; i < g_savedCull[k].size() && i < nowCount; ++i) {
             d->getMaterialNodePointer(i)->getColorBlock()->setCullMode(g_savedCull[k][i]);
         }
     }
@@ -160,6 +169,20 @@ void cull_swap_off(daAlink_c* link) {
 
 HookAction on_wrestler_execute_pre(ModContext*, void*, void*, void*) {
     g_lastWrestlerTick = g_frame;
+
+    // Live diagnostics: D-pad Up toggles the face (bit 2), D-pad Down toggles the hands (bit 8).
+    const bool up = mDoCPd_c::getHoldUp(PAD_1) != 0;
+    const bool down = mDoCPd_c::getHoldDown(PAD_1) != 0;
+    if (up && !g_prevUp) {
+        g_padXor ^= 2;
+        mods::log::info("linkle_mirror: cull mask toggled");
+    }
+    if (down && !g_prevDown) {
+        g_padXor ^= 8;
+        mods::log::info("linkle_mirror: cull mask toggled");
+    }
+    g_prevUp = up;
+    g_prevDown = down;
     return HOOK_CONTINUE;
 }
 
@@ -178,21 +201,27 @@ void on_link_execute_post(ModContext*, void* args, void*, void*) {
     set_mirrored(link, should_mirror());
 }
 
+// The swap stays on for the whole sumo match (J3D draws are queued, so restoring right after the draw
+// call could undo it before the GPU work runs). It is restored once she stops being mirrored.
 HookAction on_link_draw_pre(ModContext*, void* args, void*, void*) {
     auto* link = mods::arg<daAlink_c*>(args, 0);
     if (should_mirror()) {
         set_mirrored(link, true);
         if (g_swapCull) {
+            if (g_cullSwapped && g_swappedMask != effective_mask()) {
+                cull_swap_off(link);  // mask changed: undo, then redo with the new mask below
+            }
             cull_swap_on(link);
+        } else {
+            cull_swap_off(link);
         }
+    } else {
+        cull_swap_off(link);
     }
     return HOOK_CONTINUE;
 }
 
-void on_link_draw_post(ModContext*, void* args, void*, void*) {
-    auto* link = mods::arg<daAlink_c*>(args, 0);
-    cull_swap_off(link);
-}
+void on_link_draw_post(ModContext*, void*, void*, void*) {}
 
 ModResult register_int(const char* name, int64_t def, ConfigVarHandle* out) {
     ConfigVarDesc d = CONFIG_VAR_DESC_INIT;

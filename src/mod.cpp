@@ -35,7 +35,6 @@
 
 #include <cmath>
 #include <cstring>
-#include <string>
 #include <cstdint>
 #include <vector>
 
@@ -261,7 +260,6 @@ struct EarEntry {
 };
 std::vector<EarEntry> g_ear;
 bool g_earOn = false;
-bool g_namesLogged = false;
 
 void all_models(daAlink_c* link, J3DModel** out) {
     collect_models(link, 0x3F, out);
@@ -270,29 +268,6 @@ void all_models(daAlink_c* link, J3DModel** out) {
 const char* mat_name(J3DModelData* d, u16 i) {
     JUTNameTab* t = d->getMaterialName();
     return t != nullptr ? t->getName(i) : nullptr;
-}
-
-// One-time list of every material name on each of her models, so the log shows where things are.
-void log_names(daAlink_c* link) {
-    if (g_namesLogged) {
-        return;
-    }
-    g_namesLogged = true;
-    J3DModel* models[MAX_MODELS];
-    all_models(link, models);
-    for (int k = 0; k < MAX_MODELS; ++k) {
-        if (models[k] == nullptr) {
-            continue;
-        }
-        J3DModelData* d = models[k]->getModelData();
-        const u16 n = d->getMaterialNum();
-        for (u16 i = 0; i < n; ++i) {
-            const char* nm = mat_name(d, i);
-            std::string line = "linkle_mirror: slot " + std::to_string(k) + " mat " + std::to_string(i) +
-                               ": " + (nm != nullptr ? nm : "?");
-            mods::log::info(line.c_str());
-        }
-    }
 }
 
 void ear_off(daAlink_c* link) {
@@ -346,8 +321,11 @@ void ear_on(daAlink_c* link) {
         }
     }
     g_earOn = true;
-    mods::log::info(g_ear.empty() ? "linkle_mirror: ear material NOT found"
-                                  : "linkle_mirror: ear material found and adjusted");
+    if (g_ear.empty()) {
+        mods::log::info("linkle_mirror: ear material NOT found");
+    } else {
+        mods::log::info("linkle_mirror: ear material found and adjusted");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -441,7 +419,6 @@ HookAction on_link_draw_pre(ModContext*, void* args, void*, void*) {
             g_announced = true;
             mods::log::info("linkle_mirror: mirroring is ACTIVE (draw hook running)");
         }
-        log_names(link);
         set_mirrored(link, true);
         if (g_swapCull) {
             if (g_cullSwapped && (g_swappedMask != effective_mask() || g_swappedNone != cull_none_eff())) {

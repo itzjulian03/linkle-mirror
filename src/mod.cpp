@@ -41,10 +41,16 @@ namespace {
 ConfigVarHandle g_varMirror = 0;  // true = mirror Linkle during the sumo part
 ConfigVarHandle g_varCull = 0;    // true = swap culling while drawing her (turn off to test)
 
+ConfigVarHandle g_varFaceAxis = 0;  // axis (0=X 1=Y 2=Z, 3=none) flipped on face + hat
+ConfigVarHandle g_varHandAxis = 0;  // same, for the hands model
+ConfigVarHandle g_varBootAxis = 0;  // same, for the boots
 ConfigVarHandle g_varMask = 0;    // which of her models get the cull swap (bit mask, see collect_models)
 
 bool g_mirror = true;
 bool g_swapCull = true;
+int64_t g_faceAxis = 2;
+int64_t g_handAxis = 2;
+int64_t g_bootAxis = 0;
 int64_t g_cullMask = 1;   // body only; the other parts are mirrored by scale instead (see set_mirrored)
 int64_t g_padXor = 0;     // live toggles from the D-pad: Up flips the face bit, Down flips the hands bit
 bool g_prevUp = false;
@@ -100,23 +106,48 @@ void refresh_config() {
     if (svc_config->get_int(mod_ctx, g_varMask, &i) == MOD_OK) {
         g_cullMask = i;
     }
+    if (svc_config->get_int(mod_ctx, g_varFaceAxis, &i) == MOD_OK) {
+        g_faceAxis = i;
+    }
+    if (svc_config->get_int(mod_ctx, g_varHandAxis, &i) == MOD_OK) {
+        g_handAxis = i;
+    }
+    if (svc_config->get_int(mod_ctx, g_varBootAxis, &i) == MOD_OK) {
+        g_bootAxis = i;
+    }
 }
 
-// Force the sign of the base scale X on EVERY model that makes up her body: body, face, hat, hands and
-// both boots. Idempotent: calling it twice is harmless.
-void set_mirrored(daAlink_c* link, bool mirrored) {
-    J3DModel* parts[] = {
-        link->mpLinkModel,     link->mpLinkFaceModel,     link->mpLinkHatModel,
-        link->mpLinkHandModel, link->mpLinkBootModels[0], link->mpLinkBootModels[1],
-    };
-    for (J3DModel* m : parts) {
-        if (m == nullptr) {
-            continue;
-        }
-        Vec* s = m->getBaseScale();
-        const float mag = std::fabs(s->x);
-        s->x = mirrored ? -mag : mag;
+// Make every component of the base scale positive, then (when mirroring) negate one axis.
+// axis: 0 = X, 1 = Y, 2 = Z, anything else = leave unflipped.
+void flip_axis(J3DModel* m, bool mirrored, int64_t axis) {
+    if (m == nullptr) {
+        return;
     }
+    Vec* s = m->getBaseScale();
+    s->x = std::fabs(s->x);
+    s->y = std::fabs(s->y);
+    s->z = std::fabs(s->z);
+    if (!mirrored) {
+        return;
+    }
+    if (axis == 0) {
+        s->x = -s->x;
+    } else if (axis == 1) {
+        s->y = -s->y;
+    } else if (axis == 2) {
+        s->z = -s->z;
+    }
+}
+
+// Body is flipped on X (her left-right in model space). Her face/hat, hands and boots are separate
+// models hung off her skeleton, so their own left-right axis can be different: each has a setting.
+void set_mirrored(daAlink_c* link, bool mirrored) {
+    flip_axis(link->mpLinkModel, mirrored, 0);
+    flip_axis(link->mpLinkFaceModel, mirrored, g_faceAxis);
+    flip_axis(link->mpLinkHatModel, mirrored, g_faceAxis);
+    flip_axis(link->mpLinkHandModel, mirrored, g_handAxis);
+    flip_axis(link->mpLinkBootModels[0], mirrored, g_bootAxis);
+    flip_axis(link->mpLinkBootModels[1], mirrored, g_bootAxis);
 }
 
 // GX cull modes: 0 = none, 1 = front, 2 = back. Swap front and back, leave none alone.
@@ -259,7 +290,10 @@ extern "C" {
 MOD_EXPORT ModResult mod_initialize(ModError* error) {
     if (register_bool("mirror", true, &g_varMirror) != MOD_OK ||
         register_bool("swap_cull", true, &g_varCull) != MOD_OK ||
-        register_int("cull_mask", 1, &g_varMask) != MOD_OK)
+        register_int("cull_mask", 1, &g_varMask) != MOD_OK ||
+        register_int("face_axis", 2, &g_varFaceAxis) != MOD_OK ||
+        register_int("hand_axis", 2, &g_varHandAxis) != MOD_OK ||
+        register_int("boot_axis", 0, &g_varBootAxis) != MOD_OK)
     {
         return mods::set_error(error, MOD_ERROR, "failed to register config vars");
     }

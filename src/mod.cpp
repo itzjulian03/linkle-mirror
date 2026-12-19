@@ -10,8 +10,19 @@
 //   * A negative scale flips triangle winding, so around her draw we also swap front/back culling on
 //     her materials and restore it afterward.
 //
+// NEW in this version:
+//   * Ear fix: one material of the FACE model (the ear) can be made double-sided / cull-swapped on its
+//     own. Config: ear_mat (material index, -1 = off) and ear_mode (0 = culling off, 1 = swap).
+//     Live: D-pad Right = next face material, D-pad Left = previous. The index is logged.
+//   * Hands: set cull_mask to 9 (body + hands) first. If still see-through, press D-pad Up (culling
+//     OFF on the masked parts). Axis settings (hand_axis) still work as before.
+//   * Alignment: align_x / align_y / align_z shift HER during her execute, in her own frame, in
+//     tenths of a game unit (50 = 5.0 units). x = her right, y = up, z = her forward. Flip the sign
+//     if she moves the wrong way.
+//
 // UNVERIFIED NAMES (the compiler will tell us): daAlink_c::execute, daAlink_c::draw,
-// daAlink_c::mpLinkModel, and the J3D getters used below.
+// daAlink_c::mpLinkModel, link->current.pos, link->shape_angle.y, mDoCPd_c::getHoldLeft/Right and the
+// J3D getters used below.
 
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -46,15 +57,29 @@ ConfigVarHandle g_varHandAxis = 0;  // same, for the hands model
 ConfigVarHandle g_varBootAxis = 0;  // same, for the boots
 ConfigVarHandle g_varMask = 0;    // which of her models get the cull swap (bit mask, see collect_models)
 
+ConfigVarHandle g_varEarMat = 0;   // face material index for the ear, -1 = off
+ConfigVarHandle g_varEarMode = 0;  // 0 = culling off for the ear, 1 = swap front/back
+ConfigVarHandle g_varAlignX = 0;   // tenths of a unit, her right
+ConfigVarHandle g_varAlignY = 0;   // tenths of a unit, up
+ConfigVarHandle g_varAlignZ = 0;   // tenths of a unit, her forward
+
 bool g_mirror = true;
 bool g_swapCull = true;
 int64_t g_faceAxis = 2;
 int64_t g_handAxis = 2;
 int64_t g_bootAxis = 0;
 int64_t g_cullMask = 1;   // body only; the other parts are mirrored by scale instead (see set_mirrored)
-int64_t g_padXor = 0;     // live toggles from the D-pad: Up flips the face bit, Down flips the hands bit
+int64_t g_earMat = -1;
+int64_t g_earMode = 0;
+int64_t g_alignX = 0;
+int64_t g_alignY = 0;
+int64_t g_alignZ = 0;
+int64_t g_padXor = 0;     // live toggles from the D-pad: Down flips the face bit
+int64_t g_earStep = 0;    // live D-pad Left/Right offset added to ear_mat
 bool g_prevUp = false;
 bool g_prevDown = false;
+bool g_prevLeft = false;
+bool g_prevRight = false;
 bool g_cullNone = false;   // D-pad Up: false = swap front/back culling, true = turn culling OFF (double-sided)
 bool g_swappedNone = false;
 daAlink_c* g_lastLink = nullptr;     // last Link we touched, so mod_shutdown can undo our changes
@@ -114,6 +139,21 @@ void refresh_config() {
     }
     if (svc_config->get_int(mod_ctx, g_varBootAxis, &i) == MOD_OK) {
         g_bootAxis = i;
+    }
+    if (svc_config->get_int(mod_ctx, g_varEarMat, &i) == MOD_OK) {
+        g_earMat = i;
+    }
+    if (svc_config->get_int(mod_ctx, g_varEarMode, &i) == MOD_OK) {
+        g_earMode = i;
+    }
+    if (svc_config->get_int(mod_ctx, g_varAlignX, &i) == MOD_OK) {
+        g_alignX = i;
+    }
+    if (svc_config->get_int(mod_ctx, g_varAlignY, &i) == MOD_OK) {
+        g_alignY = i;
+    }
+    if (svc_config->get_int(mod_ctx, g_varAlignZ, &i) == MOD_OK) {
+        g_alignZ = i;
     }
 }
 
@@ -208,13 +248,119 @@ void cull_swap_off(daAlink_c* link) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Ear fix: change the culling of ONE material of the face model, on its own. Only used when the face
+// bit (2) is NOT in the cull mask, because then the face model's culling is otherwise untouched.
+
+bool g_earOn = false;
+int64_t g_earIdx = -1;
+uint8_t g_earSaved = 0;
+int64_t g_earLogged = -2;
+
+int64_t ear_effective() {
+    int64_t e = g_earMat + g_earStep;
+    return e < -1 ? -1 : e;
+}
+
+void ear_off(daAlink_c* link) {
+    if (!g_earOn) {
+        return;
+    }
+    J3DModel* f = link->mpLinkFaceModel;
+    if (f != nullptr) {
+        J3DModelData* d = f->getModelData();
+        if (g_earIdx >= 0 && g_earIdx < d->getMaterialNum()) {
+            d->getMaterialNodePointer(static_cast<u16>(g_earIdx))->getColorBlock()->setCullMode(g_earSaved);
+        }
+    }
+    g_earOn = false;
+}
+
+void ear_on(daAlink_c* link) {
+    const int64_t want = ear_effective();
+    if (g_earOn && g_earIdx == want) {
+        return;
+    }
+    ear_off(link);
+    if (want < 0 || (effective_mask() & 2) != 0) {
+        return;
+    }
+    J3DModel* f = link->mpLinkFaceModel;
+    if (f == nullptr) {
+        return;
+    }
+    J3DModelData* d = f->getModelData();
+    const u16 n = d->getMaterialNum();
+    if (want >= n) {
+        if (g_earLogged != want) {
+            g_earLogged = want;
+            mods::log::info("linkle_mirror: ear_mat is past the last face material");
+        }
+        return;
+    }
+    J3DColorBlock* cb = d->getMaterialNodePointer(static_cast<u16>(want))->getColorBlock();
+    g_earSaved = cb->getCullMode();
+    cb->setCullMode(g_earMode == 1 ? swap_cull(g_earSaved) : 0);
+    g_earIdx = want;
+    g_earOn = true;
+    if (g_earLogged != want) {
+        g_earLogged = want;
+        mods::log::info("linkle_mirror: ear fix applied to a face material (D-pad Left/Right to change)");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Alignment: shift her position during her execute only, in her own frame, then put it back.
+// Bo's hands follow her skeleton, so they follow the shifted model.
+
+bool g_alignOn = false;
+float g_alignDx = 0.0f;
+float g_alignDy = 0.0f;
+float g_alignDz = 0.0f;
+
+void align_on(daAlink_c* link) {
+    if (g_alignOn || (g_alignX == 0 && g_alignY == 0 && g_alignZ == 0)) {
+        return;
+    }
+    const float ax = static_cast<float>(g_alignX) * 0.1f;
+    const float ay = static_cast<float>(g_alignY) * 0.1f;
+    const float az = static_cast<float>(g_alignZ) * 0.1f;
+    const float rad = static_cast<float>(link->shape_angle.y) * (3.14159265f / 32768.0f);
+    const float s = std::sin(rad);
+    const float c = std::cos(rad);
+    // forward = (sin, cos), right = (cos, -sin). If she slides the wrong way, flip the sign.
+    g_alignDx = ax * c + az * s;
+    g_alignDy = ay;
+    g_alignDz = -ax * s + az * c;
+    link->current.pos.x += g_alignDx;
+    link->current.pos.y += g_alignDy;
+    link->current.pos.z += g_alignDz;
+    g_alignOn = true;
+}
+
+void align_off(daAlink_c* link) {
+    if (!g_alignOn) {
+        return;
+    }
+    link->current.pos.x -= g_alignDx;
+    link->current.pos.y -= g_alignDy;
+    link->current.pos.z -= g_alignDz;
+    g_alignOn = false;
+}
+
+// ---------------------------------------------------------------------------------------------
 
 HookAction on_wrestler_execute_pre(ModContext*, void*, void*, void*) {
     g_lastWrestlerTick = g_frame;
 
-    // Live diagnostics: D-pad Up switches swap <-> culling OFF, D-pad Down toggles the face (bit 2).
+    // Live diagnostics:
+    //   D-pad Up    : swap <-> culling OFF on the parts in cull_mask
+    //   D-pad Down  : toggle the face bit (2) in the mask
+    //   D-pad Left  : previous face material for the ear fix
+    //   D-pad Right : next face material for the ear fix
     const bool up = mDoCPd_c::getHoldUp(PAD_1) != 0;
     const bool down = mDoCPd_c::getHoldDown(PAD_1) != 0;
+    const bool left = mDoCPd_c::getHoldLeft(PAD_1) != 0;
+    const bool right = mDoCPd_c::getHoldRight(PAD_1) != 0;
     if (up && !g_prevUp) {
         g_cullNone = !g_cullNone;
         mods::log::info("linkle_mirror: cull mode toggled");
@@ -223,8 +369,16 @@ HookAction on_wrestler_execute_pre(ModContext*, void*, void*, void*) {
         g_padXor ^= 2;
         mods::log::info("linkle_mirror: face bit toggled");
     }
+    if (right && !g_prevRight) {
+        ++g_earStep;
+    }
+    if (left && !g_prevLeft) {
+        --g_earStep;
+    }
     g_prevUp = up;
     g_prevDown = down;
+    g_prevLeft = left;
+    g_prevRight = right;
     return HOOK_CONTINUE;
 }
 
@@ -233,6 +387,7 @@ HookAction on_link_execute_pre(ModContext*, void* args, void*, void*) {
     auto* link = mods::arg<daAlink_c*>(args, 0);
     if (should_mirror()) {
         set_mirrored(link, true);
+        align_on(link);
     }
     return HOOK_CONTINUE;
 }
@@ -240,6 +395,7 @@ HookAction on_link_execute_pre(ModContext*, void* args, void*, void*) {
 // Leave mirrored through the draw. If the mod is switched off or sumo ends, put her back.
 void on_link_execute_post(ModContext*, void* args, void*, void*) {
     auto* link = mods::arg<daAlink_c*>(args, 0);
+    align_off(link);
     set_mirrored(link, should_mirror());
 }
 
@@ -256,11 +412,14 @@ HookAction on_link_draw_pre(ModContext*, void* args, void*, void*) {
                 cull_swap_off(link);  // mask changed: undo, then redo with the new mask below
             }
             cull_swap_on(link);
+            ear_on(link);
         } else {
             cull_swap_off(link);
+            ear_off(link);
         }
     } else {
         cull_swap_off(link);
+        ear_off(link);
     }
     return HOOK_CONTINUE;
 }
@@ -293,7 +452,12 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         register_int("cull_mask", 1, &g_varMask) != MOD_OK ||
         register_int("face_axis", 2, &g_varFaceAxis) != MOD_OK ||
         register_int("hand_axis", 2, &g_varHandAxis) != MOD_OK ||
-        register_int("boot_axis", 0, &g_varBootAxis) != MOD_OK)
+        register_int("boot_axis", 0, &g_varBootAxis) != MOD_OK ||
+        register_int("ear_mat", -1, &g_varEarMat) != MOD_OK ||
+        register_int("ear_mode", 0, &g_varEarMode) != MOD_OK ||
+        register_int("align_x", 0, &g_varAlignX) != MOD_OK ||
+        register_int("align_y", 0, &g_varAlignY) != MOD_OK ||
+        register_int("align_z", 0, &g_varAlignZ) != MOD_OK)
     {
         return mods::set_error(error, MOD_ERROR, "failed to register config vars");
     }
@@ -326,6 +490,8 @@ MOD_EXPORT ModResult mod_update(ModError*) {
 MOD_EXPORT ModResult mod_shutdown(ModError*) {
     // Mods can be disabled/reloaded at runtime: undo what we changed on her so nothing stays flipped.
     if (g_lastLink != nullptr && static_cast<uint32_t>(g_frame - g_lastLinkFrame) <= 3) {
+        align_off(g_lastLink);
+        ear_off(g_lastLink);
         cull_swap_off(g_lastLink);
         set_mirrored(g_lastLink, false);
     }

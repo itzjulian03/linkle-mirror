@@ -49,6 +49,10 @@ int64_t g_cullMask = 15;  // body + face + hat + hands
 int64_t g_padXor = 0;     // live toggles from the D-pad: Up flips the face bit, Down flips the hands bit
 bool g_prevUp = false;
 bool g_prevDown = false;
+bool g_cullNone = false;   // D-pad Up: false = swap front/back culling, true = turn culling OFF (double-sided)
+bool g_swappedNone = false;
+daAlink_c* g_lastLink = nullptr;     // last Link we touched, so mod_shutdown can undo our changes
+uint32_t g_lastLinkFrame = 0xFFFFFF00u;
 
 int64_t effective_mask() {
     return g_cullMask ^ g_padXor;
@@ -127,6 +131,7 @@ void cull_swap_on(daAlink_c* link) {
         return;
     }
     g_swappedMask = effective_mask();
+    g_swappedNone = g_cullNone;
     J3DModel* models[MAX_MODELS];
     collect_models(link, g_swappedMask, models);
     for (int k = 0; k < MAX_MODELS; ++k) {
@@ -140,7 +145,7 @@ void cull_swap_on(daAlink_c* link) {
         for (u16 i = 0; i < n; ++i) {
             J3DColorBlock* cb = d->getMaterialNodePointer(i)->getColorBlock();
             g_savedCull[k][i] = cb->getCullMode();
-            cb->setCullMode(swap_cull(g_savedCull[k][i]));
+            cb->setCullMode(g_swappedNone ? 0 : swap_cull(g_savedCull[k][i]));
         }
     }
     g_cullSwapped = true;
@@ -170,16 +175,16 @@ void cull_swap_off(daAlink_c* link) {
 HookAction on_wrestler_execute_pre(ModContext*, void*, void*, void*) {
     g_lastWrestlerTick = g_frame;
 
-    // Live diagnostics: D-pad Up toggles the face (bit 2), D-pad Down toggles the hands (bit 8).
+    // Live diagnostics: D-pad Up switches swap <-> culling OFF, D-pad Down toggles the face (bit 2).
     const bool up = mDoCPd_c::getHoldUp(PAD_1) != 0;
     const bool down = mDoCPd_c::getHoldDown(PAD_1) != 0;
     if (up && !g_prevUp) {
-        g_padXor ^= 2;
-        mods::log::info("linkle_mirror: cull mask toggled");
+        g_cullNone = !g_cullNone;
+        mods::log::info("linkle_mirror: cull mode toggled");
     }
     if (down && !g_prevDown) {
-        g_padXor ^= 8;
-        mods::log::info("linkle_mirror: cull mask toggled");
+        g_padXor ^= 2;
+        mods::log::info("linkle_mirror: face bit toggled");
     }
     g_prevUp = up;
     g_prevDown = down;
@@ -205,10 +210,12 @@ void on_link_execute_post(ModContext*, void* args, void*, void*) {
 // call could undo it before the GPU work runs). It is restored once she stops being mirrored.
 HookAction on_link_draw_pre(ModContext*, void* args, void*, void*) {
     auto* link = mods::arg<daAlink_c*>(args, 0);
+    g_lastLink = link;
+    g_lastLinkFrame = g_frame;
     if (should_mirror()) {
         set_mirrored(link, true);
         if (g_swapCull) {
-            if (g_cullSwapped && g_swappedMask != effective_mask()) {
+            if (g_cullSwapped && (g_swappedMask != effective_mask() || g_swappedNone != g_cullNone)) {
                 cull_swap_off(link);  // mask changed: undo, then redo with the new mask below
             }
             cull_swap_on(link);
@@ -277,6 +284,11 @@ MOD_EXPORT ModResult mod_update(ModError*) {
 }
 
 MOD_EXPORT ModResult mod_shutdown(ModError*) {
+    // Mods can be disabled/reloaded at runtime: undo what we changed on her so nothing stays flipped.
+    if (g_lastLink != nullptr && static_cast<uint32_t>(g_frame - g_lastLinkFrame) <= 3) {
+        cull_swap_off(g_lastLink);
+        set_mirrored(g_lastLink, false);
+    }
     mods::log::info("linkle_mirror unloaded");
     return MOD_OK;
 }

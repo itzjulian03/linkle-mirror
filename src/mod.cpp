@@ -64,7 +64,6 @@ int collect_models(daAlink_c* link, J3DModel** out) {
     add(link->mpLinkModel);
     add(link->mpLinkFaceModel);
     add(link->mpLinkHatModel);
-    add(link->mpKatsuraModel);
     return n;
 }
 

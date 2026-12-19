@@ -11,9 +11,8 @@
 //     her materials and restore it afterward.
 //
 // NEW in this version:
-//   * Ear fix: one material of the FACE model (the ear) can be made double-sided / cull-swapped on its
-//     own. Config: ear_mat (material index, -1 = off) and ear_mode (0 = culling off, 1 = swap).
-//     Live: D-pad Right = next face material, D-pad Left = previous. The index is logged.
+//   * Ear fix: every material named "al_ear*" (bls.bmd > al_ear_m) gets its own culling, found by name.
+//     Config: ear_mode (0 = culling off, 1 = swap, 2 = leave as is).
 //   * Hands: set cull_mask to 9 (body + hands) first. If still see-through, press D-pad Up (culling
 //     OFF on the masked parts). Axis settings (hand_axis) still work as before.
 //   * Alignment: align_x / align_y / align_z shift HER during her execute, in her own frame, in
@@ -35,6 +34,8 @@
 #include "m_Do/m_Do_controller_pad.h"
 
 #include <cmath>
+#include <cstring>
+#include <string>
 #include <cstdint>
 #include <vector>
 
@@ -57,8 +58,7 @@ ConfigVarHandle g_varHandAxis = 0;  // same, for the hands model
 ConfigVarHandle g_varBootAxis = 0;  // same, for the boots
 ConfigVarHandle g_varMask = 0;    // which of her models get the cull swap (bit mask, see collect_models)
 
-ConfigVarHandle g_varEarMat = 0;   // face material index for the ear, -1 = off
-ConfigVarHandle g_varEarMode = 0;  // 0 = culling off for the ear, 1 = swap front/back
+ConfigVarHandle g_varEarMode = 0;  // ear (material "al_ear*"): 0 = culling off, 1 = swap, 2 = leave as is
 ConfigVarHandle g_varAlignX = 0;   // tenths of a unit, her right
 ConfigVarHandle g_varAlignY = 0;   // tenths of a unit, up
 ConfigVarHandle g_varAlignZ = 0;   // tenths of a unit, her forward
@@ -69,18 +69,14 @@ bool g_swapCull = true;
 int64_t g_faceAxis = 2;
 int64_t g_handAxis = 2;
 int64_t g_bootAxis = 0;
-int64_t g_cullMask = 1;   // body only; the other parts are mirrored by scale instead (see set_mirrored)
-int64_t g_earMat = -1;
+int64_t g_cullMask = 9;   // body only; the other parts are mirrored by scale instead (see set_mirrored)
 int64_t g_earMode = 0;
-int64_t g_alignX = 0;
+int64_t g_alignX = 30;
 int64_t g_alignY = 0;
 int64_t g_alignZ = 0;
 int64_t g_padXor = 0;     // live toggles from the D-pad: Down flips the face bit
-int64_t g_earStep = 0;    // live D-pad Left/Right offset added to ear_mat
 bool g_prevUp = false;
 bool g_prevDown = false;
-bool g_prevLeft = false;
-bool g_prevRight = false;
 bool g_cullNoneCfg = false;
 bool g_cullNone = false;   // D-pad Up: false = swap front/back culling, true = turn culling OFF (double-sided)
 bool g_swappedNone = false;
@@ -148,9 +144,6 @@ void refresh_config() {
     }
     if (svc_config->get_int(mod_ctx, g_varBootAxis, &i) == MOD_OK) {
         g_bootAxis = i;
-    }
-    if (svc_config->get_int(mod_ctx, g_varEarMat, &i) == MOD_OK) {
-        g_earMat = i;
     }
     if (svc_config->get_int(mod_ctx, g_varEarMode, &i) == MOD_OK) {
         g_earMode = i;
@@ -257,70 +250,111 @@ void cull_swap_off(daAlink_c* link) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Ear fix: change the culling of ONE material of the face model, on its own. Only used when the face
-// bit (2) is NOT in the cull mask, because then the face model's culling is otherwise untouched.
+// Ear fix: find every material whose name contains "al_ear" (bls.bmd > al_ear_m) on any of her models
+// and give it its own culling, after the normal swap. ear_mode: 0 = culling off, 1 = swap the
+// current mode, 2 = leave as is.
 
+struct EarEntry {
+    J3DModel* m;
+    u16 idx;
+    uint8_t saved;
+};
+std::vector<EarEntry> g_ear;
 bool g_earOn = false;
-int64_t g_earIdx = -1;
-uint8_t g_earSaved = 0;
-int64_t g_earLogged = -2;
+bool g_namesLogged = false;
 
-int64_t ear_effective() {
-    int64_t e = g_earMat + g_earStep;
-    return e < -1 ? -1 : e;
+void all_models(daAlink_c* link, J3DModel** out) {
+    collect_models(link, 0x3F, out);
+}
+
+const char* mat_name(J3DModelData* d, u16 i) {
+    JUTNameTab* t = d->getMaterialName();
+    return t != nullptr ? t->getName(i) : nullptr;
+}
+
+// One-time list of every material name on each of her models, so the log shows where things are.
+void log_names(daAlink_c* link) {
+    if (g_namesLogged) {
+        return;
+    }
+    g_namesLogged = true;
+    J3DModel* models[MAX_MODELS];
+    all_models(link, models);
+    for (int k = 0; k < MAX_MODELS; ++k) {
+        if (models[k] == nullptr) {
+            continue;
+        }
+        J3DModelData* d = models[k]->getModelData();
+        const u16 n = d->getMaterialNum();
+        for (u16 i = 0; i < n; ++i) {
+            const char* nm = mat_name(d, i);
+            std::string line = "linkle_mirror: slot " + std::to_string(k) + " mat " + std::to_string(i) +
+                               ": " + (nm != nullptr ? nm : "?");
+            mods::log::info(line.c_str());
+        }
+    }
 }
 
 void ear_off(daAlink_c* link) {
     if (!g_earOn) {
         return;
     }
-    J3DModel* f = link->mpLinkFaceModel;
-    if (f != nullptr) {
-        J3DModelData* d = f->getModelData();
-        if (g_earIdx >= 0 && g_earIdx < d->getMaterialNum()) {
-            d->getMaterialNodePointer(static_cast<u16>(g_earIdx))->getColorBlock()->setCullMode(g_earSaved);
+    J3DModel* models[MAX_MODELS];
+    all_models(link, models);
+    for (const EarEntry& e : g_ear) {
+        bool alive = false;
+        for (int k = 0; k < MAX_MODELS; ++k) {
+            alive = alive || (models[k] == e.m);
+        }
+        if (!alive) {
+            continue;
+        }
+        J3DModelData* d = e.m->getModelData();
+        if (e.idx < d->getMaterialNum()) {
+            d->getMaterialNodePointer(e.idx)->getColorBlock()->setCullMode(e.saved);
         }
     }
+    g_ear.clear();
     g_earOn = false;
 }
 
 void ear_on(daAlink_c* link) {
-    const int64_t want = ear_effective();
-    if (g_earOn && g_earIdx == want) {
+    if (g_earOn) {
         return;
     }
-    ear_off(link);
-    if (want < 0 || (effective_mask() & 2) != 0) {
-        return;
-    }
-    J3DModel* f = link->mpLinkFaceModel;
-    if (f == nullptr) {
-        return;
-    }
-    J3DModelData* d = f->getModelData();
-    const u16 n = d->getMaterialNum();
-    if (want >= n) {
-        if (g_earLogged != want) {
-            g_earLogged = want;
-            mods::log::info("linkle_mirror: ear_mat is past the last face material");
+    J3DModel* models[MAX_MODELS];
+    all_models(link, models);
+    for (int k = 0; k < MAX_MODELS; ++k) {
+        if (models[k] == nullptr) {
+            continue;
         }
-        return;
+        J3DModelData* d = models[k]->getModelData();
+        const u16 n = d->getMaterialNum();
+        for (u16 i = 0; i < n; ++i) {
+            const char* nm = mat_name(d, i);
+            if (nm == nullptr || std::strstr(nm, "al_ear") == nullptr) {
+                continue;
+            }
+            J3DColorBlock* cb = d->getMaterialNodePointer(i)->getColorBlock();
+            EarEntry e{models[k], i, cb->getCullMode()};
+            g_ear.push_back(e);
+            if (g_earMode == 0) {
+                cb->setCullMode(0);
+            } else if (g_earMode == 1) {
+                cb->setCullMode(swap_cull(e.saved));
+            }
+        }
     }
-    J3DColorBlock* cb = d->getMaterialNodePointer(static_cast<u16>(want))->getColorBlock();
-    g_earSaved = cb->getCullMode();
-    cb->setCullMode(g_earMode == 1 ? swap_cull(g_earSaved) : 0);
-    g_earIdx = want;
     g_earOn = true;
-    if (g_earLogged != want) {
-        g_earLogged = want;
-        mods::log::info("linkle_mirror: ear fix applied to a face material (D-pad Left/Right to change)");
-    }
+    mods::log::info(g_ear.empty() ? "linkle_mirror: ear material NOT found"
+                                  : "linkle_mirror: ear material found and adjusted");
 }
 
 // ---------------------------------------------------------------------------------------------
 // Alignment: shift her position during her execute only, in her own frame, then put it back.
 // Bo's hands follow her skeleton, so they follow the shifted model.
 
+bool g_announced = false;
 bool g_alignOn = false;
 float g_alignDx = 0.0f;
 float g_alignDy = 0.0f;
@@ -364,12 +398,8 @@ HookAction on_wrestler_execute_pre(ModContext*, void*, void*, void*) {
     // Live diagnostics:
     //   D-pad Up    : swap <-> culling OFF on the parts in cull_mask
     //   D-pad Down  : toggle the face bit (2) in the mask
-    //   D-pad Left  : previous face material for the ear fix
-    //   D-pad Right : next face material for the ear fix
-    const bool up = mDoCPd_c::getHoldUp(PAD_1) != 0;
+        const bool up = mDoCPd_c::getHoldUp(PAD_1) != 0;
     const bool down = mDoCPd_c::getHoldDown(PAD_1) != 0;
-    const bool left = mDoCPd_c::getHoldLeft(PAD_1) != 0;
-    const bool right = mDoCPd_c::getHoldRight(PAD_1) != 0;
     if (up && !g_prevUp) {
         g_cullNone = !g_cullNone;
         mods::log::info("linkle_mirror: cull mode toggled");
@@ -378,16 +408,8 @@ HookAction on_wrestler_execute_pre(ModContext*, void*, void*, void*) {
         g_padXor ^= 2;
         mods::log::info("linkle_mirror: face bit toggled");
     }
-    if (right && !g_prevRight) {
-        ++g_earStep;
-    }
-    if (left && !g_prevLeft) {
-        --g_earStep;
-    }
     g_prevUp = up;
     g_prevDown = down;
-    g_prevLeft = left;
-    g_prevRight = right;
     return HOOK_CONTINUE;
 }
 
@@ -415,20 +437,27 @@ HookAction on_link_draw_pre(ModContext*, void* args, void*, void*) {
     g_lastLink = link;
     g_lastLinkFrame = g_frame;
     if (should_mirror()) {
+        if (!g_announced) {
+            g_announced = true;
+            mods::log::info("linkle_mirror: mirroring is ACTIVE (draw hook running)");
+        }
+        log_names(link);
         set_mirrored(link, true);
         if (g_swapCull) {
             if (g_cullSwapped && (g_swappedMask != effective_mask() || g_swappedNone != cull_none_eff())) {
+                ear_off(link);
                 cull_swap_off(link);  // mask changed: undo, then redo with the new mask below
             }
             cull_swap_on(link);
             ear_on(link);
         } else {
-            cull_swap_off(link);
             ear_off(link);
+            cull_swap_off(link);
         }
     } else {
-        cull_swap_off(link);
         ear_off(link);
+        cull_swap_off(link);
+        g_announced = false;
     }
     return HOOK_CONTINUE;
 }
@@ -459,13 +488,12 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     if (register_bool("mirror", true, &g_varMirror) != MOD_OK ||
         register_bool("swap_cull", true, &g_varCull) != MOD_OK ||
         register_bool("cull_none", false, &g_varCullNone) != MOD_OK ||
-        register_int("cull_mask", 1, &g_varMask) != MOD_OK ||
+        register_int("cull_mask", 9, &g_varMask) != MOD_OK ||
         register_int("face_axis", 2, &g_varFaceAxis) != MOD_OK ||
         register_int("hand_axis", 2, &g_varHandAxis) != MOD_OK ||
         register_int("boot_axis", 0, &g_varBootAxis) != MOD_OK ||
-        register_int("ear_mat", -1, &g_varEarMat) != MOD_OK ||
         register_int("ear_mode", 0, &g_varEarMode) != MOD_OK ||
-        register_int("align_x", 0, &g_varAlignX) != MOD_OK ||
+        register_int("align_x", 30, &g_varAlignX) != MOD_OK ||
         register_int("align_y", 0, &g_varAlignY) != MOD_OK ||
         register_int("align_z", 0, &g_varAlignZ) != MOD_OK)
     {

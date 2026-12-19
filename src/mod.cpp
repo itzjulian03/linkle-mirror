@@ -40,8 +40,11 @@ namespace {
 ConfigVarHandle g_varMirror = 0;  // true = mirror Linkle during the sumo part
 ConfigVarHandle g_varCull = 0;    // true = swap culling while drawing her (turn off to test)
 
+ConfigVarHandle g_varMask = 0;    // which of her models get the cull swap (bit mask, see collect_models)
+
 bool g_mirror = true;
 bool g_swapCull = true;
+int64_t g_cullMask = 15;  // body + face + hat + hands
 
 uint32_t g_frame = 0;
 uint32_t g_lastWrestlerTick = 0xFFFFFF00u;
@@ -51,49 +54,18 @@ constexpr int MAX_MODELS = 8;
 std::vector<uint8_t> g_savedCull[MAX_MODELS];
 bool g_cullSwapped = false;
 
-// Every separate J3D model that makes up her visible body. Her face, hair and hat are NOT part of
-// mpLinkModel, so they need their own cull swap. Names are from memory of d_a_alink.h; delete or fix
-// any the compiler rejects (and add any other J3DModel* members of daAlink_c you find there).
-int collect_models(daAlink_c* link, J3DModel** out) {
-    int n = 0;
-    auto add = [&](J3DModel* m) {
-        if (m != nullptr && n < MAX_MODELS) {
-            out[n++] = m;
-        }
+// Her visible body is several separate J3D models. Fixed slots, so the mask bit for each is stable:
+//   1 = body, 2 = face, 4 = hat, 8 = hands, 16 = left boot, 32 = right boot
+// Slots whose bit is off (or whose model doesn't exist right now) are nullptr.
+void collect_models(daAlink_c* link, int64_t mask, J3DModel** out) {
+    J3DModel* all[MAX_MODELS] = {
+        link->mpLinkModel,        link->mpLinkFaceModel,    link->mpLinkHatModel,
+        link->mpLinkHandModel,    link->mpLinkBootModels[0], link->mpLinkBootModels[1],
+        nullptr,                  nullptr,
     };
-    add(link->mpLinkModel);
-    add(link->mpLinkFaceModel);
-    add(link->mpLinkHatModel);
-    return n;
-}
-
-bool in_sumo() {
-    return static_cast<uint32_t>(g_frame - g_lastWrestlerTick) <= 3;
-}
-
-bool should_mirror() {
-    return g_mirror && in_sumo();
-}
-
-void refresh_config() {
-    bool b = false;
-    if (svc_config->get_bool(mod_ctx, g_varMirror, &b) == MOD_OK) {
-        g_mirror = b;
+    for (int k = 0; k < MAX_MODELS; ++k) {
+        out[k] = ((mask >> k) & 1) ? all[k] : nullptr;
     }
-    if (svc_config->get_bool(mod_ctx, g_varCull, &b) == MOD_OK) {
-        g_swapCull = b;
-    }
-}
-
-// Force the sign of the model's base scale X. Idempotent: calling it twice is harmless.
-void set_mirrored(daAlink_c* link, bool mirrored) {
-    J3DModel* m = link->mpLinkModel;
-    if (m == nullptr) {
-        return;
-    }
-    Vec* s = m->getBaseScale();
-    const float mag = std::fabs(s->x);
-    s->x = mirrored ? -mag : mag;
 }
 
 // GX cull modes: 0 = none, 1 = front, 2 = back. Swap front and back, leave none alone.
@@ -107,13 +79,20 @@ uint8_t swap_cull(uint8_t c) {
     return c;
 }
 
+int64_t g_swappedMask = 0;
+
 void cull_swap_on(daAlink_c* link) {
     if (g_cullSwapped) {
         return;
     }
+    g_swappedMask = g_cullMask;
     J3DModel* models[MAX_MODELS];
-    const int count = collect_models(link, models);
-    for (int k = 0; k < count; ++k) {
+    collect_models(link, g_swappedMask, models);
+    for (int k = 0; k < MAX_MODELS; ++k) {
+        g_savedCull[k].clear();
+        if (models[k] == nullptr) {
+            continue;
+        }
         J3DModelData* d = models[k]->getModelData();
         const u16 n = d->getMaterialNum();
         g_savedCull[k].assign(n, 0);
@@ -131,11 +110,13 @@ void cull_swap_off(daAlink_c* link) {
         return;
     }
     J3DModel* models[MAX_MODELS];
-    const int count = collect_models(link, models);
-    for (int k = 0; k < count; ++k) {
+    collect_models(link, g_swappedMask, models);
+    for (int k = 0; k < MAX_MODELS; ++k) {
+        if (models[k] == nullptr) {
+            continue;
+        }
         J3DModelData* d = models[k]->getModelData();
-        const u16 n = d->getMaterialNum();
-        for (u16 i = 0; i < n && i < g_savedCull[k].size(); ++i) {
+        for (u16 i = 0; i < g_savedCull[k].size(); ++i) {
             d->getMaterialNodePointer(i)->getColorBlock()->setCullMode(g_savedCull[k][i]);
         }
     }
@@ -180,6 +161,14 @@ void on_link_draw_post(ModContext*, void* args, void*, void*) {
     cull_swap_off(link);
 }
 
+ModResult register_int(const char* name, int64_t def, ConfigVarHandle* out) {
+    ConfigVarDesc d = CONFIG_VAR_DESC_INIT;
+    d.name = name;
+    d.type = CONFIG_VAR_INT;
+    d.default_int = def;
+    return svc_config->register_var(mod_ctx, &d, out);
+}
+
 ModResult register_bool(const char* name, bool def, ConfigVarHandle* out) {
     ConfigVarDesc d = CONFIG_VAR_DESC_INIT;
     d.name = name;
@@ -194,7 +183,8 @@ extern "C" {
 
 MOD_EXPORT ModResult mod_initialize(ModError* error) {
     if (register_bool("mirror", true, &g_varMirror) != MOD_OK ||
-        register_bool("swap_cull", true, &g_varCull) != MOD_OK)
+        register_bool("swap_cull", true, &g_varCull) != MOD_OK ||
+        register_int("cull_mask", 15, &g_varMask) != MOD_OK)
     {
         return mods::set_error(error, MOD_ERROR, "failed to register config vars");
     }
